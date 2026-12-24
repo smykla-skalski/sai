@@ -45,6 +45,8 @@ Use this only for the sole pending structured test on the current clean revision
 
 The final line must be exactly `Test Verdict: PASS (partial)` from the wrapper or `TEST_ADVERSARY_VERDICT: PASS (partial)` from the tester. For the tester form, verify the `Criteria:` list and the `Untested:` details against the report. Preserve the original label. Mixed or repeated verdicts block recovery.
 
+Prefer the full commit in the terminal response. If it contains only one distinct backticked lowercase abbreviation (7–12 digits in hexadecimal), require a unique match in the repository and two independent records of the full commit. Preserve the terminal text verbatim. Include `message.position` and the earlier native `head` command item from the same run in the projection. Require a completed, untruncated `git rev-parse HEAD` (direct or through the verified Python isolation wrapper) with only the exact full commit as output. Verify the wrapper against the original test evidence. Supply `summary` in the recovery request as the absolute path to the saved tester JSON with `revision`, `dispatchId`, `verdict` and `recordedAt`. Check the recorded command ID, prefix and summary digest in the audit. Missing, late, ambiguous or conflicting evidence blocks recovery. The explicit user grant and all other checks still apply.
+
 When the prerequisite review also recorded PATH, verify the same pair of digests on the same revision and all other review inputs and evidence. Recovery checks the review for this receipt only. It never grants reuse on a future dispatch.
 
 ## Failed review launch

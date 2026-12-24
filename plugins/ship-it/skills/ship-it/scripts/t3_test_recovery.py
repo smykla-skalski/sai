@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -169,6 +170,86 @@ def partial_verdict(text: str, criteria: list[dict[str, Any]]) -> str:
     return verdict
 
 
+SHORT_ID = re.compile(r"`([0-9a-f]{7,12})`")
+HEAD_COMMAND = re.compile(
+    r"\$ (?:python3 -B (/[\w./-]+/isolate[\w-]*\.py) )?git rev-parse HEAD"
+)
+
+
+def verify_short_revision(
+    native: dict[str, Any],
+    worker: dict[str, Any],
+    op: dict[str, Any],
+    summary_path: object,
+) -> dict[str, str]:
+    """Corroborate an abbreviated revision without executing the recorded command."""
+    revision = op["revision"]
+    message = native["message"]
+    head = native["head"]
+    prefixes = set(SHORT_ID.findall(message["text"]))
+    require(len(prefixes) == 1, "expected one distinct abbreviated commit")
+    prefix = prefixes.pop()
+    require(
+        re.fullmatch(r"[a-f0-9]{40}", revision)
+        and revision.startswith(prefix)
+        and not re.search(r"\b[a-fA-F0-9]{40}\b", message["text"]),
+        "conflicting or invalid abbreviated revision",
+    )
+    command, _, output = head["text"].partition("\n")
+    match = HEAD_COMMAND.fullmatch(command)
+    require(
+        match
+        and output.rstrip("\r\n") == revision
+        and head["sourceThreadId"] == message["sourceThreadId"]
+        and head["runId"] == message["runId"]
+        and head["type"] == "command_execution"
+        and head["status"] == "completed"
+        and head["createdBy"] is None
+        and head["textTruncated"] is False
+        and isinstance(head["itemId"], str)
+        and head["itemId"].strip()
+        and head["itemId"] != message["itemId"]
+        and type(head["position"]) is int
+        and type(message["position"]) is int
+        and 0 < head["position"] < message["position"],
+        "expected the original tester's complete HEAD observation",
+    )
+    summary, checksum = read_object(summary_path)
+    require(
+        summary["revision"] == revision
+        and summary["dispatchId"] == worker["dispatchId"]
+        and summary["verdict"] == "PASS (partial)"
+        and timestamp(worker["startedAt"])
+        <= timestamp(head["updatedAt"])
+        <= timestamp(summary["recordedAt"])
+        <= timestamp(worker["result"]["recordedAt"]),
+        "tester summary or HEAD timeline mismatch",
+    )
+    try:
+        # Git extends a prefix past seven digits when needed for uniqueness.
+        unique = subprocess.run(
+            ["/usr/bin/env", "git", "rev-parse", "--short=7", "HEAD"],
+            cwd=op["inputManifest"]["repository"],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        msg = "cannot verify the abbreviated commit"
+        raise ConvergenceError(msg) from error
+    shortest = unique.stdout.strip()
+    require(
+        re.fullmatch(rb"[0-9a-f]{7,12}", shortest)
+        and prefix.encode().startswith(shortest),
+        "ambiguous commit",
+    )
+    return {
+        "headItemId": head["itemId"],
+        "shortRevision": prefix,
+        "summaryDigest": checksum,
+    }
+
+
 def verify_message(
     native: dict[str, Any],
     report: dict[str, Any],
@@ -189,7 +270,6 @@ def verify_message(
         and isinstance(text, str)
         and message["text"] == text
         and report["revision"] == revision
-        and revision in text
         and report["verdict"] == "PASS (partial)"
         and "No test performed:" not in text
         and "Gate failure:" not in text,
@@ -249,6 +329,9 @@ def recover_checked(
     worker = terminal_worker(checkpoint, op, report)
     verify_run(native, worker, report)
     verdict, gaps = verify_message(native, report, op["revision"])
+    corroboration = {}
+    if op["revision"] not in report["response"]:
+        corroboration = verify_short_revision(native, worker, op, request["summary"])
     paths = path_change(checkpoint, op)
     check_dispatch(
         checkpoint,
@@ -256,6 +339,7 @@ def recover_checked(
         recovery_paths=(paths["reservedPathDigest"], paths["completionPathDigest"]),
     )
     audit = {
+        **corroboration,
         **paths,
         "grantId": grant["id"],
         "evidenceDigest": evidence_hash,
