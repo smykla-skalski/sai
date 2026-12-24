@@ -119,6 +119,7 @@ class ValidationReuseTest(reservations.ReservationFixture):
         *,
         ending: str = "Test Verdict: PASS (partial)",
         shared_path: bool = False,
+        abbreviated: bool = False,
     ) -> None:
         if shared_path:
             self.spec["environment"]["variables"].extend(["PATH", "SAI_REVIEW_ONLY"])
@@ -145,7 +146,8 @@ class ValidationReuseTest(reservations.ReservationFixture):
             "startedAt": "2026-10-15T21:00:02Z",
             "completedAt": "2026-10-15T21:00:05Z",
         }
-        response = f"HEAD {self.revision}\nOffline only\n{ending}"
+        shown = f"`{self.revision[:7]}`" if abbreviated else self.revision
+        response = f"HEAD {shown}\nOffline only\n{ending}"
         result = {
             "owner": owner,
             "dispatchId": "tester",
@@ -159,7 +161,7 @@ class ValidationReuseTest(reservations.ReservationFixture):
             ],
         }
         self.report.write_text(json.dumps(result))
-        observed = {
+        observed: dict[str, Any] = {
             "thread": {
                 "threadId": thread,
                 "latestRunId": run["runId"],
@@ -179,6 +181,31 @@ class ValidationReuseTest(reservations.ReservationFixture):
                 "textTruncated": False,
             },
         }
+        if abbreviated:
+            observed["message"]["position"] = 5
+            observed["head"] = {
+                "itemId": "command:1",
+                "position": 3,
+                "sourceThreadId": thread,
+                "runId": run["runId"],
+                "createdBy": None,
+                "type": "command_execution",
+                "status": "completed",
+                "textTruncated": False,
+                "text": f"$ python3 -B /lab/isolate.py git rev-parse HEAD\n{self.revision}",
+                "updatedAt": "2026-10-15T21:00:03Z",
+            }
+            self.summary = self.output.with_name("summary.json")
+            self.summary.write_text(
+                json.dumps(
+                    {
+                        "revision": self.revision,
+                        "dispatchId": "tester",
+                        "verdict": "PASS (partial)",
+                        "recordedAt": "2026-10-15T21:00:03.5Z",
+                    }
+                )
+            )
         self.proof.write_text(json.dumps(observed))
         document["workerRecovery"].append(
             {
@@ -231,6 +258,8 @@ class ValidationReuseTest(reservations.ReservationFixture):
             "output": str(self.report),
             "evidence": str(self.proof),
         }
+        if hasattr(self, "summary"):
+            request["summary"] = str(self.summary)
         return self.cli(
             "recover-test-path",
             "--checkpoint",
@@ -238,6 +267,46 @@ class ValidationReuseTest(reservations.ReservationFixture):
             "--recovery-json",
             json.dumps(request),
         )
+
+    def test_short_revision_needs_matching_command_and_tester_summary(self) -> None:
+        self.prepare_path_recovery(abbreviated=True)
+        before = self.read()
+        proof = json.loads(self.proof.read_text())
+        summary = self.summary.read_bytes()
+        with patch.dict(
+            os.environ, PATH=os.environ["PATH"] + os.pathsep + str(self.repository)
+        ):
+            for key, value in (
+                ("runId", "run:other"),
+                ("sourceThreadId", "other"),
+                ("textTruncated", True),
+                ("status", "failed"),
+                ("position", 6),
+                ("updatedAt", "2026-10-15T21:00:04Z"),
+                ("text", f"$ echo git rev-parse HEAD\n{self.revision}"),
+                ("text", "$ git rev-parse HEAD\n" + "0" * 40),
+            ):
+                with self.subTest(field=key):
+                    altered = copy.deepcopy(proof)
+                    altered["head"][key] = value
+                    self.proof.write_text(json.dumps(altered))
+                    self.assert_denied(self.recover_test())
+            self.proof.write_text(json.dumps(proof))
+            for key in ("dispatchId", "revision", "verdict", "recordedAt"):
+                altered = json.loads(summary)
+                altered[key] = "different"
+                self.summary.write_text(json.dumps(altered))
+                self.assert_denied(self.recover_test())
+            self.assertEqual(self.read(), before)
+            self.summary.write_bytes(summary)
+            result = self.assert_ok(self.recover_test())
+            audit = result["pathRecovery"]
+            self.assertEqual(audit["headItemId"], "command:1")
+            self.assertEqual(audit["shortRevision"], self.revision[:7])
+            self.assertEqual(
+                audit["summaryDigest"], hashlib.sha256(summary).hexdigest()
+            )
+            self.assertEqual(result["untested"], ["ac2"])
 
     def test_t3_path_recovery_is_single_use_and_revision_bound(self) -> None:
         self.prepare_path_recovery()
