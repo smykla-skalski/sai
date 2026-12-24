@@ -473,6 +473,8 @@ def assess(
                 if previous["status"] == "completed"
                 else "incomplete-result",
             )
+        if "pathRecovery" in previous and previous["revision"] != revision:
+            reasons.append("recovery-bound-to-original-revision")
     decision = {
         "kind": kind,
         "revision": revision,

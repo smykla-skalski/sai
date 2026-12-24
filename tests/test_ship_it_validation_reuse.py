@@ -5,12 +5,15 @@ Copyright 2026 Smykla Skalski, MIT License.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import test_ship_it_reservations as reservations
 
@@ -110,6 +113,208 @@ class ValidationReuseTest(reservations.ReservationFixture):
         if kind == "review":
             result["findings"] = []
         self.assert_ok(self.finish("initial", result))
+
+    def prepare_path_recovery(self) -> None:
+        self.complete()
+        self.spec["environment"]["variables"].append("PATH")
+        self.save_manifest()
+        self.assert_ok(self.structured("manual", "test"))
+        self.report = self.output.with_name("report.json")
+        self.proof = self.output.with_name("native.json")
+        document = self.read()
+        op = document["convergence"]["reservations"][-1]
+        owner = "node:delegated-task:one"
+        thread = "thread:delegated-task:one"
+        run = {
+            "runId": "run:one",
+            "model": "claude-model",
+            "executedModel": "claude-model",
+            "providerInstanceId": "claudeAgent",
+            "status": "completed",
+            "startedAt": "2026-10-15T21:00:02Z",
+            "completedAt": "2026-10-15T21:00:05Z",
+        }
+        response = f"HEAD {self.revision}\nOffline only\nTest Verdict: PASS (partial)"
+        result = {
+            "owner": owner,
+            "dispatchId": "tester",
+            "run": run,
+            "revision": self.revision,
+            "verdict": "PASS (partial)",
+            "response": response,
+            "criteria": [
+                {"id": "ac1", "status": "passed"},
+                {"id": "ac2", "status": "untested"},
+            ],
+        }
+        self.report.write_text(json.dumps(result))
+        observed = {
+            "thread": {
+                "threadId": thread,
+                "latestRunId": run["runId"],
+                "status": "completed",
+                "activeRunId": None,
+                "pendingRequestCount": 0,
+            },
+            "run": run,
+            "message": {
+                "itemId": "message:1",
+                "runId": run["runId"],
+                "text": response,
+                "sourceThreadId": thread,
+                "createdBy": "agent",
+                "type": "assistant_message",
+                "status": "completed",
+                "textTruncated": False,
+            },
+        }
+        self.proof.write_text(json.dumps(observed))
+        document["workerRecovery"].append(
+            {
+                "dispatchId": "tester",
+                "owner": owner,
+                "target": {"reservationId": "manual"},
+                "registeredAt": "2026-10-15T21:00:01Z",
+                "deadlineAt": "2026-10-15T21:30:01Z",
+                "startedAt": "2026-10-15T21:00:03Z",
+                "acknowledgedAt": "2026-10-15T21:00:06Z",
+                "ownerReleasedAt": "2026-10-15T21:00:07Z",
+                "lastReconciledAt": None,
+                "ownerObservation": "T3 completed run:one.",
+                "result": {
+                    "eventId": "terminal",
+                    "status": "completed",
+                    "checkpointPath": str(self.path),
+                    "recordedAt": "2026-10-15T21:00:04Z",
+                },
+            }
+        )
+        self.write(document)
+        checksum = hashlib.sha256(self.report.read_bytes()).hexdigest()
+        grant = {
+            "id": "restore",
+            "status": "active",
+            "limits": [],
+            "scope": [f"t3-test-path:manual:{self.revision}:{op['inputs']}:{checksum}"],
+            "source": {
+                "kind": "user-reply",
+                "request": "Allow this one PATH change?",
+                "message": "Yes, only this test",
+                "reference": "user:2",
+            },
+        }
+        self.assert_ok(
+            self.cli(
+                "add-grant",
+                "--checkpoint",
+                str(self.path),
+                "--grant-json",
+                json.dumps(grant),
+            )
+        )
+
+    def recover_test(self) -> subprocess.CompletedProcess[str]:
+        request = {
+            "id": "manual",
+            "grantId": "restore",
+            "output": str(self.report),
+            "evidence": str(self.proof),
+        }
+        return self.cli(
+            "recover-test-path",
+            "--checkpoint",
+            str(self.path),
+            "--recovery-json",
+            json.dumps(request),
+        )
+
+    def test_t3_path_recovery_is_single_use_and_revision_bound(self) -> None:
+        self.prepare_path_recovery()
+        before = self.read()
+        self.assert_denied(self.recover_test())
+        with patch.dict(
+            os.environ, PATH=os.environ["PATH"] + os.pathsep + str(self.repository)
+        ):
+            self.assert_denied(
+                self.finish("manual", {"verdict": "passed", "output": str(self.report)})
+            )
+            audit = self.assert_ok(self.recover_test())["pathRecovery"]
+            self.assertNotEqual(
+                audit["reservedPathDigest"], audit["completionPathDigest"]
+            )
+            self.assert_denied(self.recover_test())
+        after = self.read()
+        for field in ("workerRecovery", "authorization"):
+            self.assertEqual(after[field], before[field])
+        for field in (
+            "reviewCycles",
+            "broadTestRuns",
+            "fullQualityGateRuns",
+            "fixPasses",
+        ):
+            self.assertEqual(after["convergence"][field], before["convergence"][field])
+        test = after["convergence"]["reservations"][-1]
+        self.assertEqual(
+            test["inputSnapshot"],
+            before["convergence"]["reservations"][-1]["inputSnapshot"],
+        )
+        self.assertEqual(test["result"]["untested"], ["ac2"])
+        self.assertEqual(test["pathRecovery"], audit)
+        self.assertEqual(after["gateVerdicts"][-1]["status"], "passed")
+        self.move_head("unrelated")
+        self.assertIn(
+            "recovery-bound-to-original-revision", self.assess("test")["reasons"]
+        )
+
+    def test_t3_path_recovery_requires_matching_evidence(self) -> None:
+        self.prepare_path_recovery()
+        before = self.read()
+        proof = json.loads(self.proof.read_text())
+        with patch.dict(
+            os.environ, PATH=os.environ["PATH"] + os.pathsep + str(self.repository)
+        ):
+            for part, key, value in (
+                ("thread", "activeRunId", "new"),
+                ("thread", "pendingRequestCount", 1),
+                ("thread", "threadId", "other"),
+                ("thread", "latestRunId", "later"),
+                ("run", "executedModel", None),
+                ("run", "status", "failed"),
+                ("message", "text", "Test Verdict: PASS"),
+                ("message", "createdBy", "user"),
+                ("message", "textTruncated", True),
+                ("message", "runId", "another"),
+            ):
+                with self.subTest(field=key):
+                    changed = copy.deepcopy(proof)
+                    changed[part][key] = value
+                    self.proof.write_text(json.dumps(changed))
+                    self.assert_denied(self.recover_test())
+                    self.assertEqual(self.read(), before)
+            self.proof.write_text(json.dumps(proof))
+            with patch.dict(os.environ, SAI_REUSE_TEST_ENV="different"):
+                self.assert_denied(self.recover_test())
+            for key, replacement in (
+                ("scope", ["t3-test-path"]),
+                ("status", "revoked"),
+            ):
+                changed = copy.deepcopy(before)
+                changed["authorization"]["grants"][-1][key] = replacement
+                self.write(changed)
+                self.assert_denied(self.recover_test())
+            for key, observation in (
+                ("owner", "node:delegated-task:other"),
+                ("ownerObservation", "T3 run:one-more"),
+                ("acknowledgedAt", None),
+            ):
+                changed = copy.deepcopy(before)
+                changed["workerRecovery"][-1][key] = observation
+                self.write(changed)
+                self.assert_denied(self.recover_test())
+            self.write(before)
+            self.report.write_text(self.report.read_text() + " ")
+            self.assert_denied(self.recover_test())
+            self.assertEqual(self.read(), before)
 
     def test_empty_inputs_manifest_is_rejected_without_a_decision(self) -> None:
         before = self.read()
