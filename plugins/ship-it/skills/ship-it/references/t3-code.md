@@ -34,6 +34,15 @@ An issue worker without T3 Code tools sends its gate request to the coordinator,
 
 Record the actual producer in enabled evidence or checkpoint `gateVerdicts`: provider `codex` for a Codex child, `claude-code` for a Claude child, and the child's concrete model. A child whose actual provider or model differs from the requested selector is a post-dispatch `routeDiagnostics` entry, and its verdict does not satisfy the gate.
 
+## Test receipt after a coordinator restart
+
+Use this only for the sole pending structured test on the current clean revision after `finish` reports changed inputs. Establish from host records that the coordinator restarted. Compare the reserved and fresh snapshots. Only the PATH digest may differ. The digest does not establish which directories changed.
+
+1. Read the bound tester's original terminal turn with `t3_thread_read`. Match its provider, executed model, scope, revision, full response and all criterion outcomes to the preserved JSON report. Require one acknowledged and released worker. Stop on any uncertainty. The report must contain `owner`, `dispatchId`, `revision`, `run`, `response`, `verdict` (`PASS (partial)`) and `criteria` with distinct IDs and both passed and untested cases.
+2. Save an independent private JSON projection from T3. Keep `thread` fields `threadId`, `latestRunId`, `status`, `pendingRequestCount`, `activeRunId`. For `run` select exactly the report's run fields from the latest native run. For `message` retain the final assistant item's `sourceThreadId`, `runId`, `itemId`, `type`, `createdBy`, `status`, `textTruncated` and complete `text`. Never reconstruct this file from the report. The CLI checks the supplied projection offline. It cannot authenticate T3 itself.
+3. Obtain the original user's explicit approval for this discrepancy and partial result. Record the question, reply and source reference with `add-grant`, kind `user-reply`, empty limits and a single scope `t3-test-path:RESERVATION_ID:FULL_REVISION:RESERVED_INPUT_DIGEST:REPORT_SHA256`. Use the original reservation's `inputs` and the digest of the exact approved report bytes.
+4. Run `bookkeeping.py recover-test-path --checkpoint FILE --recovery-json OBJECT`. Supply `id` (reservation), `grantId`, `output` (absolute report path) and `evidence` (absolute projection path). Verify the stored `pathRecovery`, both PATH digests, unchanged counters and untested IDs. Preserve the report and projection privately. Keep all gaps in the PR. A recovered result cannot transfer to another revision. Never edit PATH, resubmit a test or infer broader approval.
+
 ## Failed review launch
 
 Use `record-worker-event` with `kind: release-failed-launch` only when the provider explicitly reports a failure before model execution. Confirm the original dispatch has a bound owner, no `started` or `result` receipt and a completed review reservation with verdict `failed` and empty findings. Adopted records are ineligible.

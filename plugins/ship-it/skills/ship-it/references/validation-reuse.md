@@ -55,6 +55,8 @@ A verified passing review/test/quality result records an exact-current-revision 
 
 ## Changed behavior and focused recovery
 
+If only the coordinator's PATH changed after an independent T3 test, keep the reservation open. Follow [T3 test receipt recovery](t3-code.md#test-receipt-after-a-coordinator-restart) only with explicit approval for that exact result. Normal `finish` still requires identical inputs.
+
 Changed inputs invalidate the affected gate; they do not grant another broad pass. Apply the retained convergence policy and scoped authorization. Focused recovery records each affected acceptance criterion, correction and executed reproduction separately in `convergence.acceptanceRecovery`. Carry unaffected criterion results only with their input/output provenance. A missing, failed or unverifiable criterion remains unsatisfied; focused success does not fill missing broad evidence or promote an unrelated failed result. Keep the original counters and receipt immutable.
 
 After default-branch integration, assess every affected review/test/quality manifest. Unchanged source plus unchanged dependencies, invocation, runtime and policy carries the verified result to the current PR head with explicit provenance. Changed scope or inputs require focused verification or a permitted gate; unchanged branch filenames alone cannot prove runtime independence.

@@ -275,6 +275,8 @@ Validation reservations use `bookkeeping.py reserve` and `finish` under the same
 
 Structured reservations retain `inputManifest`, its captured `inputSnapshot`, the canonical input fingerprint and completed `outputArtifact` path/digest. `convergence.validityDecisions` records each current-head assessment and changed dimensions without spending a gate allowance. Verified unchanged results retain their original receipt and current-head gate provenance; invalidated verdicts become stale. See [validation-reuse.md](validation-reuse.md). Never replace missing criterion evidence with a blanket passing attestation.
 
+For a verified coordinator restart, [bookkeeping.py recover-test-path](t3-code.md#test-receipt-after-a-coordinator-restart) stores the one-use grant, original and completion PATH digests and T3 references in the reservation's `pathRecovery`. It retains the original inputs and the partial result's untested criteria.
+
 ## Repository identity recovery
 
 Creation requires the supplied repository identity to equal the canonical task repository. To recover an existing GitHub checkpoint with an issue URL or `github:owner/repo:issue` stored as its repository identity, run:

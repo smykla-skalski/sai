@@ -15,6 +15,7 @@ Usage:
   bookkeeping.py assess --checkpoint FILE --kind KIND
       --revision SHA --inputs-json MANIFEST
   bookkeeping.py finish --checkpoint FILE --id ID --result-json OBJECT
+  bookkeeping.py recover-test-path --checkpoint FILE --recovery-json OBJECT
   bookkeeping.py create --repository PATH --identity TEXT --source-json OBJECT
       --title TEXT --objective TEXT --criteria-json ARRAY [--source-url URL]
       [--default-branch NAME] [--branch NAME] [--enable FEATURE,...]
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
 import checkpoint_state
 import ci_triage
 import orchestration_state
+import t3_test_recovery
 import worker_recovery
 from checkpoint_state import StateError
 from ci_triage import TriageError
@@ -107,6 +109,7 @@ SECTION_COMMANDS: Final[frozenset[str]] = frozenset(
         "set-hosted-review-decision",
         "record-gate",
         "add-grant",
+        "recover-test-path",
         "record-acceptance-recovery",
         "set-findings",
         "resolve-reassessment",
@@ -131,6 +134,7 @@ JSON_SECTION_COMMANDS: Final[
     ),
     "record-gate": ("--verdict-json", checkpoint_state.record_gate),
     "add-grant": ("--grant-json", checkpoint_state.add_grant),
+    "recover-test-path": ("--recovery-json", t3_test_recovery.recover),
     "record-acceptance-recovery": (
         "--recovery-json",
         record_acceptance_recovery,
@@ -1581,6 +1585,7 @@ def add_state_commands(
         ),
         ("record-gate", "--verdict-json", "record one gate verdict"),
         ("add-grant", "--grant-json", "record one authorization grant"),
+        ("recover-test-path", "--recovery-json", "verify a resumed T3 test receipt"),
         (
             "record-acceptance-recovery",
             "--recovery-json",
