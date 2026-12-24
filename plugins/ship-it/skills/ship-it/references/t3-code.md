@@ -43,6 +43,10 @@ Use this only for the sole pending structured test on the current clean revision
 3. Obtain the original user's explicit approval for this discrepancy and partial result. Record the question, reply and source reference with `add-grant`, kind `user-reply`, empty limits and a single scope `t3-test-path:RESERVATION_ID:FULL_REVISION:RESERVED_INPUT_DIGEST:REPORT_SHA256`. Use the original reservation's `inputs` and the digest of the exact approved report bytes.
 4. Run `bookkeeping.py recover-test-path --checkpoint FILE --recovery-json OBJECT`. Supply `id` (reservation), `grantId`, `output` (absolute report path) and `evidence` (absolute projection path). Verify the stored `pathRecovery`, both PATH digests, unchanged counters and untested IDs. Preserve the report and projection privately. Keep all gaps in the PR. A recovered result cannot transfer to another revision. Never edit PATH, resubmit a test or infer broader approval.
 
+The final line must be exactly `Test Verdict: PASS (partial)` from the wrapper or `TEST_ADVERSARY_VERDICT: PASS (partial)` from the tester. For the tester form, verify the `Criteria:` list and the `Untested:` details against the report. Preserve the original label. Mixed or repeated verdicts block recovery.
+
+When the prerequisite review also recorded PATH, verify the same pair of digests on the same revision and all other review inputs and evidence. Recovery checks the review for this receipt only. It never grants reuse on a future dispatch.
+
 ## Failed review launch
 
 Use `record-worker-event` with `kind: release-failed-launch` only when the provider explicitly reports a failure before model execution. Confirm the original dispatch has a bound owner, no `started` or `result` receipt and a completed review reservation with verdict `failed` and empty findings. Adopted records are ineligible.
