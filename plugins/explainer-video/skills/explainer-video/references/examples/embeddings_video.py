@@ -436,7 +436,7 @@ def labeled(
     xy: Point2DLike, text: str, color: ParsableManimColor, side: Vector3DLike
 ) -> VGroup:
     """Return a dot at xy with text on its side."""
-    d = Dot((*xy, 0), radius=0.1, color=color)
+    d = Dot((xy[0], xy[1], 0), radius=0.1, color=color)
     return VGroup(d, T(text, 26, color).next_to(d, side, buff=0.15))
 
 
