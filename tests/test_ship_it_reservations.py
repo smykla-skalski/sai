@@ -5,6 +5,7 @@ Copyright 2026 Smykla Skalski, MIT License.
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 import sys
@@ -910,7 +911,7 @@ class ReassessmentResolutionTest(ReservationFixture):
         self.assert_denied(self.resolve(self.resolution()))
 
 
-class ClosedGateOwnerTest(ReservationFixture):
+class GateOwnerFixture(ReservationFixture):
     def event(self, dispatch: str, kind: str, at: str, data: dict) -> dict:
         return self.assert_ok(self.send(dispatch, kind, at, data))
 
@@ -953,6 +954,242 @@ class ClosedGateOwnerTest(ReservationFixture):
             "security",
         )
 
+
+class FailedLaunchTest(GateOwnerFixture):
+    at = "2026-10-15T21:20:00Z"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.data: dict = {
+            "task": {
+                "taskId": self.release["owner"],
+                "childNodeId": self.release["owner"],
+                "childThreadId": "thread-one",
+                "childRunId": "run-one",
+                "latestTerminalRunId": "run-one",
+                "status": "failed",
+                "latestTerminalStatus": "failed",
+                "workState": "result_available",
+                "executedModel": None,
+                "hasPendingChildRuns": False,
+                "hasPendingQuestion": False,
+                "pendingApproval": None,
+                "waitTimedOut": False,
+            },
+            "thread": {
+                "threadId": "thread-one",
+                "latestRunId": "run-one",
+                "activeRunId": None,
+                "status": "failed",
+                "pendingRequestCount": 0,
+            },
+            "run": {
+                "runId": "run-one",
+                "status": "failed",
+                "completedAt": "2026-10-15T21:01:00.123Z",
+            },
+            "observation": "Provider rejected sign-in before model execution",
+        }
+
+    def bind(self) -> None:
+        self.event(
+            "gate-one",
+            "bind-owner",
+            "2026-10-15T21:00:01Z",
+            {"owner": self.release["owner"]},
+        )
+
+    def grant(self, identity: str) -> None:
+        grant = {
+            "id": identity,
+            "source": {
+                "kind": "user-reply",
+                "message": "yes",
+                "request": "One additional review",
+                "reference": f"user:{identity}",
+            },
+            "scope": ["reviewCycles"],
+            "limits": [{"resource": "reviewCycles", "maximum": 1, "used": 0}],
+            "status": "active",
+        }
+        self.assert_ok(
+            self.cli(
+                "add-grant",
+                "--checkpoint",
+                str(self.path),
+                "--grant-json",
+                json.dumps(grant),
+            )
+        )
+
+    def test_two_failures_stay_charged_and_one_retry_spends_once(self) -> None:
+        self.bind()
+        failed = {"verdict": "failed", "findings": []}
+        self.assert_ok(self.finish("review-one", failed))
+        self.event(
+            "gate-one",
+            "release-owner",
+            self.at,
+            {"hostStatus": "exited", "observation": "first reviewer exited"},
+        )
+        self.grant("retry-one")
+        self.assert_ok(
+            self.reserve(
+                "two", "review", "affected-files:initial", "--grant", "retry-one"
+            )
+        )
+        self.event(
+            "gate-two",
+            "register",
+            "2026-10-15T21:21:00Z",
+            {
+                "target": {"reservationId": "two"},
+                "owner": "second",
+                "deadlineAt": "2026-10-15T22:00:00Z",
+            },
+        )
+        self.assert_ok(self.finish("two", failed))
+        self.grant("retry-two")
+        retry = ("three", "review", "affected-files:initial", "--grant", "retry-two")
+        self.assert_denied(self.reserve(*retry))
+        before = self.read()
+        self.data["task"].update(taskId="second", childNodeId="second")
+        self.data["run"]["completedAt"] = "2026-10-15T21:22:00Z"
+        self.event(
+            "gate-two", "release-failed-launch", "2026-10-15T21:23:00Z", self.data
+        )
+        self.assertEqual(self.read()["authorization"], before["authorization"])
+        self.assertTrue(self.assert_ok(self.reserve(*retry))["dispatch"])
+        self.assertFalse(self.assert_ok(self.reserve(*retry))["dispatch"])
+        after = self.read()
+        self.assertEqual(after["convergence"]["reviewCycles"], 3)
+        self.assertEqual(
+            after["convergence"]["reservations"][:2],
+            before["convergence"]["reservations"],
+        )
+        self.assertEqual(
+            [g["limits"][0]["used"] for g in after["authorization"]["grants"][1:]],
+            [1, 1],
+        )
+
+    def deny(self, data: dict) -> None:
+        before = self.path.read_bytes()
+        self.assert_denied(
+            self.send("gate-one", "release-failed-launch", self.at, data)
+        )
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_release_preserves_failure_and_requires_separate_retry_authority(
+        self,
+    ) -> None:
+        self.bind()
+        self.assert_ok(self.finish("review-one", {"verdict": "failed", "findings": []}))
+        self.assert_denied(self.reserve(*self.next_review))
+        before = self.read()
+        args = ("gate-one", "release-failed-launch", self.at, self.data)
+        self.assertTrue(self.event(*args)["applied"])
+        self.assertFalse(self.event(*args)["applied"])
+        self.deny({**self.data, "observation": "changed"})
+        after = self.read()
+        (record,) = after["workerRecovery"]
+        self.assertEqual(record["ownerReleasedAt"], self.at)
+        self.assertEqual(
+            json.loads(record["ownerObservation"]),
+            {"kind": "release-failed-launch", **self.data},
+        )
+        self.assertIsNone(record["result"])
+        self.assertIsNone(record["startedAt"])
+        for field in ("convergence", "gateVerdicts", "authorization", "workflow"):
+            self.assertEqual(after[field], before[field])
+        self.assert_denied(self.reserve("review-two"))
+        self.assertTrue(self.assert_ok(self.reserve(*self.next_review))["dispatch"])
+
+    def test_rejects_pending_passed_unbound_and_started(self) -> None:
+        initial = self.read()
+        self.bind()
+        self.deny(self.data)
+        self.assert_ok(self.finish("review-one", {"verdict": "passed", "findings": []}))
+        self.deny(self.data)
+        self.write(initial)
+        self.assert_ok(self.finish("review-one", {"verdict": "failed", "findings": []}))
+        self.deny(self.data)
+        self.write(initial)
+        self.bind()
+        self.event("gate-one", "started", self.at, {})
+        self.assert_ok(self.finish("review-one", {"verdict": "failed", "findings": []}))
+        self.deny(self.data)
+
+    def test_result_without_started_receipt_still_blocks_release(self) -> None:
+        self.bind()
+        self.event(
+            "gate-one",
+            "result",
+            self.at,
+            {
+                "eventId": "worker-failure",
+                "status": "failed",
+                "checkpointPath": str(self.path),
+            },
+        )
+        self.assert_ok(self.finish("review-one", {"verdict": "failed", "findings": []}))
+        self.deny(self.data)
+
+    def test_rejects_ambiguous_or_mismatched_host_evidence(self) -> None:
+        self.bind()
+        self.assert_ok(self.finish("review-one", {"verdict": "failed", "findings": []}))
+        self.assert_denied(
+            self.send(
+                "gate-one",
+                "release-owner",
+                self.at,
+                {"hostStatus": "failed", "observation": "failed"},
+            )
+        )
+        for section, fields in (
+            (
+                "task",
+                {
+                    "taskId": "another",
+                    "childNodeId": "another",
+                    "childRunId": "",
+                    "latestTerminalRunId": "older",
+                    "status": "running",
+                    "latestTerminalStatus": "cancelled",
+                    "executedModel": "model",
+                    "workState": "waiting_for_children",
+                    "hasPendingChildRuns": True,
+                    "pendingApproval": {},
+                    "hasPendingQuestion": 0,
+                    "waitTimedOut": True,
+                },
+            ),
+            (
+                "thread",
+                {
+                    "threadId": "another",
+                    "latestRunId": "newer",
+                    "status": "running",
+                    "activeRunId": "newer",
+                    "pendingRequestCount": False,
+                },
+            ),
+            ("run", {"runId": "older", "status": "completed", "completedAt": None}),
+        ):
+            for key, value in fields.items():
+                with self.subTest(section=section, key=key):
+                    data = copy.deepcopy(self.data)
+                    data[section][key] = value
+                    self.deny(data)
+        for instant in ("2026-10-15T20:59:59Z", "2026-10-15T21:20:01Z"):
+            self.deny(
+                {**self.data, "run": {**self.data["run"], "completedAt": instant}}
+            )
+        self.deny({**self.data, "observation": " "})
+        del self.data["task"]["executedModel"]
+        self.deny(self.data)
+
+
+class ClosedGateOwnerTest(GateOwnerFixture):
     def test_finished_unbound_gate_records_owner_and_release(self) -> None:
         self.assert_denied(
             self.send(

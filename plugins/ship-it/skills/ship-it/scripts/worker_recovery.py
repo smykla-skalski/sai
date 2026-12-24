@@ -10,12 +10,14 @@ Copyright 2026 Smykla Skalski, MIT License.
 from __future__ import annotations
 
 import copy
+import json
 from datetime import datetime
 from typing import Any, Final
 
 from checkpoint_state import StateError, commit_id, non_empty, require, utc_timestamp
 
 MAX_RECORDS: Final[int] = 256
+MAX_FAILURE_NOTE: Final[int] = 512
 
 
 def timestamp(value: object, field: str) -> datetime:
@@ -273,7 +275,7 @@ def record_event(checkpoint: dict[str, Any], event: dict[str, Any]) -> dict[str,
         at >= timestamp(record["registeredAt"], "registeredAt"),
         "worker event precedes registration",
     )
-    if kind in {"bind-owner", "release-closed-gate"}:
+    if kind in {"bind-owner", "release-closed-gate", "release-failed-launch"}:
         return owner_event(checkpoint, record, event)
     require(
         record["owner"] is not None or kind == "release-owner",
@@ -514,7 +516,102 @@ def owner_event(
     """Route owner binding events, which may arrive before execution facts."""
     if event["kind"] == "bind-owner":
         return bind_owner(checkpoint, record, event["data"])
+    if event["kind"] == "release-failed-launch":
+        return release_failed_launch(checkpoint, record, event)
     return release_closed_gate(checkpoint, record, event)
+
+
+def failed_launch_evidence(data: dict[str, Any], owner: str) -> datetime:
+    """Match the terminal T3 task to its idle thread and latest failed run."""
+    require(
+        set(data) == {"task", "thread", "run", "observation"}
+        and all(isinstance(data[key], dict) for key in ("task", "thread", "run")),
+        "failed launch requires task, thread, run and observation",
+    )
+    task, thread, run = data["task"], data["thread"], data["run"]
+    run_id = non_empty(task.get("childRunId"), "childRunId")
+    thread_id = non_empty(task.get("childThreadId"), "childThreadId")
+    require(
+        task
+        == {
+            "taskId": owner,
+            "childNodeId": owner,
+            "childThreadId": thread_id,
+            "childRunId": run_id,
+            "latestTerminalRunId": run_id,
+            "status": "failed",
+            "latestTerminalStatus": "failed",
+            "workState": "result_available",
+            "executedModel": None,
+            "pendingApproval": None,
+            "hasPendingChildRuns": False,
+            "hasPendingQuestion": False,
+            "waitTimedOut": False,
+        }
+        and task["hasPendingChildRuns"] is False
+        and task["hasPendingQuestion"] is False
+        and task["waitTimedOut"] is False,
+        "expected the bound failed task without model execution or pending work",
+    )
+    require(
+        thread
+        == {
+            "threadId": thread_id,
+            "latestRunId": run_id,
+            "status": "failed",
+            "activeRunId": None,
+            "pendingRequestCount": 0,
+        }
+        and type(thread["pendingRequestCount"]) is int,
+        "expected the matching failed thread without active or pending work",
+    )
+    require(
+        set(run) == {"runId", "status", "completedAt"}
+        and run["runId"] == run_id
+        and run["status"] == "failed",
+        "expected the latest failed run",
+    )
+    require(
+        len(non_empty(data["observation"], "pre-start failure evidence"))
+        <= MAX_FAILURE_NOTE,
+        "summarize the pre-start failure in at most 512 characters",
+    )
+    return timestamp(run["completedAt"], "completedAt")
+
+
+def release_failed_launch(
+    checkpoint: dict[str, Any],
+    record: dict[str, Any],
+    event: dict[str, Any],
+) -> dict[str, Any]:
+    """Release a failed pre-start reviewer without refunding or attesting its gate."""
+    reservation_id = record["target"].get("reservationId")
+    require(
+        not record.get("adopted")
+        and record["startedAt"] is None
+        and record["result"] is None
+        and any(
+            item["id"] == reservation_id
+            and item["kind"] == "review"
+            and item["status"] == "completed"
+            and item["result"]["verdict"] == "failed"
+            and item["result"].get("findings") == []
+            for item in checkpoint["convergence"]["reservations"]
+        ),
+        "expected a failed review without execution, a worker result or findings",
+    )
+    owner = non_empty(record["owner"], "bound reviewer")
+    completed = failed_launch_evidence(event["data"], owner)
+    require(
+        timestamp(record["registeredAt"], "registeredAt")
+        <= completed
+        <= timestamp(event["at"], "at"),
+        "failed run must finish between registration and release",
+    )
+    observation = json.dumps(
+        {"kind": event["kind"], **event["data"]}, sort_keys=True, separators=(",", ":")
+    )
+    return release_gate_owner(record, event, owner, observation)
 
 
 def release_closed_gate(
@@ -555,6 +652,13 @@ def release_closed_gate(
         "owner release requires terminal native task status",
     )
     observation = non_empty(data["observation"], "host observation")
+    return release_gate_owner(record, event, owner, observation)
+
+
+def release_gate_owner(
+    record: dict[str, Any], event: dict[str, Any], owner: str, observation: str
+) -> dict[str, Any]:
+    """Persist one terminal observation and accept only exact replays."""
     dispatch = record["dispatchId"]
     if (
         record["owner"] == owner

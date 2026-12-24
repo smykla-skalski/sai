@@ -33,3 +33,16 @@ An issue worker without T3 Code tools sends its gate request to the coordinator,
 ## Evidence
 
 Record the actual producer in enabled evidence or checkpoint `gateVerdicts`: provider `codex` for a Codex child, `claude-code` for a Claude child, and the child's concrete model. A child whose actual provider or model differs from the requested selector is a post-dispatch `routeDiagnostics` entry, and its verdict does not satisfy the gate.
+
+## Failed review launch
+
+Use `record-worker-event` with `kind: release-failed-launch` only when the provider explicitly reports a failure before model execution. Confirm the original dispatch has a bound owner, no `started` or `result` receipt and a completed review reservation with verdict `failed` and empty findings. Adopted records are ineligible.
+
+After the terminal notification, match the delegating parent's `task_status` to `t3_thread_read` for the child. Copy exactly these fields into `data`. Preserve JSON types and explicit nulls. Missing evidence, a timeout, a later run or pending work keeps the owner held.
+
+- `task` from the status response. Both `taskId` and `childNodeId` match the bound owner. Include `childThreadId`, matching `childRunId` and `latestTerminalRunId`, `status` and `latestTerminalStatus` both `failed`, `workState: result_available`, `executedModel` and `pendingApproval` both null, and `hasPendingChildRuns`, `hasPendingQuestion` and `waitTimedOut` all false.
+- `thread` from the child. Include matching `threadId` and `latestRunId`, `status: failed`, `activeRunId: null` and `pendingRequestCount: 0`.
+- `run` from the latest run. Include the same `runId`, `status: failed` and UTC `completedAt` between registration and the event time. The host can start a turn before provider authentication finishes.
+- `observation` summarizing the native pre-execution failure in at most 512 characters. Omit credentials and raw logs.
+
+The checkpoint stores the evidence in `ownerObservation`. Reconcile before any replacement and apply the usual reservation and grant checks. Use a fresh dispatch ID only when authorized.
