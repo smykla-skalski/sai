@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -118,11 +119,61 @@ def verify_run(
     )
 
 
+CRITERION = re.compile(r"^(?:[-*] )?(?:\*\*)?AC(\d+[a-zA-Z]?)\b")
+GAP_ID = re.compile(r"\bAC\d+[a-zA-Z]?\b")
+OUTCOME = re.compile(r" - (PASS|UNTESTED|FAIL|BLOCKED)\b")
+
+
+def verify_tester_rows(lines: list[str], criteria: list[dict[str, Any]]) -> None:
+    """Match the tester's plain or Markdown AC list to the ordered report."""
+    require(lines.count("Criteria:") == 1, "expected one tester criteria list")
+    rows = []
+    gaps = []
+    for line in lines[lines.index("Criteria:") + 1 :]:
+        if line.startswith("Untested:"):
+            gaps.append(line.removeprefix("Untested:").strip())
+        match = CRITERION.match(line)
+        if match:
+            outcomes = OUTCOME.findall(line)
+            require(outcomes in (["PASS"], ["UNTESTED"]), "ambiguous tester outcome")
+            status = "passed" if outcomes == ["PASS"] else "untested"
+            rows.append(("ac" + match[1].lower(), status))
+    expected = [
+        (row["id"].lower().replace("ac-", "ac", 1), row["status"]) for row in criteria
+    ]
+    missing = {key for key, status in rows if status == "untested"}
+    require(
+        rows == expected
+        and len(gaps) == 1
+        and {key.lower() for key in GAP_ID.findall(gaps[0])} == missing,
+        "tester criteria or untested details do not match the report",
+    )
+
+
+def partial_verdict(text: str, criteria: list[dict[str, Any]]) -> str:
+    """Keep the original wrapper or tester verdict and reject mixed reports."""
+    lines = text.rstrip("\r\n").splitlines()
+    require(
+        bool(lines)
+        and text.count("Test Verdict:") + text.count("TEST_ADVERSARY_VERDICT:") == 1,
+        "expected exactly one T3 test verdict",
+    )
+    verdict = lines[-1]
+    if verdict == "TEST_ADVERSARY_VERDICT: PASS (partial)":
+        verify_tester_rows(lines, criteria)
+    else:
+        require(
+            verdict == "Test Verdict: PASS (partial)",
+            "expected partial T3 test verdict",
+        )
+    return verdict
+
+
 def verify_message(
     native: dict[str, Any],
     report: dict[str, Any],
     revision: str,
-) -> list[str]:
+) -> tuple[str, list[str]]:
     """Keep partial coverage explicit and refuse any conflicting verdict."""
     message = native["message"]
     text = report["response"]
@@ -140,8 +191,6 @@ def verify_message(
         and report["revision"] == revision
         and revision in text
         and report["verdict"] == "PASS (partial)"
-        and text.strip().endswith("Test Verdict: PASS (partial)")
-        and text.count("Test Verdict:") == 1
         and "No test performed:" not in text
         and "Gate failure:" not in text,
         "expected the original partial T3 test response for this revision",
@@ -154,7 +203,9 @@ def verify_message(
         and len({row["id"] for row in criteria}) == len(criteria),
         "expected passed and untested criteria with distinct IDs",
     )
-    return [row["id"] for row in criteria if row["status"] == "untested"]
+    return partial_verdict(text, criteria), [
+        row["id"] for row in criteria if row["status"] == "untested"
+    ]
 
 
 def recover(checkpoint: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
@@ -185,7 +236,6 @@ def recover_checked(
         op["status"] == "reserved" and "inputSnapshot" in op,
         "recovery requires a pending structured test",
     )
-    check_dispatch(checkpoint, op)
     report, checksum = read_object(request["output"])
     scope = f"t3-test-path:{op['id']}:{op['revision']}:{op['inputs']}:{checksum}"
     grant = active_grant(checkpoint, request["grantId"])
@@ -198,9 +248,15 @@ def recover_checked(
     native, evidence_hash = read_object(request["evidence"])
     worker = terminal_worker(checkpoint, op, report)
     verify_run(native, worker, report)
-    gaps = verify_message(native, report, op["revision"])
+    verdict, gaps = verify_message(native, report, op["revision"])
+    paths = path_change(checkpoint, op)
+    check_dispatch(
+        checkpoint,
+        op,
+        recovery_paths=(paths["reservedPathDigest"], paths["completionPathDigest"]),
+    )
     audit = {
-        **path_change(checkpoint, op),
+        **paths,
         "grantId": grant["id"],
         "evidenceDigest": evidence_hash,
         "dispatchId": worker["dispatchId"],
@@ -213,7 +269,7 @@ def recover_checked(
     op["pathRecovery"] = audit
     op["result"] = {
         "verdict": "passed",
-        "summary": "Test Verdict: PASS (partial)",
+        "summary": verdict,
         "untested": gaps,
         "output": request["output"],
         "model": native["run"]["executedModel"],

@@ -443,6 +443,18 @@ def assess(
     snapshot: dict[str, Any],
 ) -> dict[str, Any]:
     """Persist an observable validity decision for the latest gate result."""
+    decision = validity_decision(checkpoint, kind, revision, snapshot)
+    store_decision(checkpoint, decision)
+    return decision
+
+
+def validity_decision(
+    checkpoint: dict[str, Any],
+    kind: str,
+    revision: str,
+    snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare gate inputs and evidence without recording a reuse decision."""
     require(kind in GATES, "reuse supports review, test and quality only")
     require(
         revision == checkpoint["workflow"]["revision"],
@@ -487,7 +499,6 @@ def assess(
     if changes:
         decision["changedFileCount"] = len(changes)
         decision["changedFiles"] = changes[:MAX_NAMED_FILES]
-    store_decision(checkpoint, decision)
     return decision
 
 
@@ -543,6 +554,8 @@ def review_provenance_valid(
     checkpoint: dict[str, Any],
     verdict: dict[str, Any],
     revision: str,
+    *,
+    recovery_paths: tuple[str, str] | None = None,
 ) -> bool:
     """Recheck reusable review evidence at the test prerequisite boundary."""
     provenance = verdict.get("provenance")
@@ -568,7 +581,25 @@ def review_provenance_valid(
     except ConvergenceError as error:
         unavailable_decision(checkpoint, "review", revision, error)
         return False
-    decision = assess(checkpoint, "review", revision, snapshot)
+    if recovery_paths is None:
+        decision = assess(checkpoint, "review", revision, snapshot)
+    else:
+        # Verify the original prerequisite without granting future review reuse.
+        original = operation["inputSnapshot"]
+        before = original["environment"]["variables"].get("PATH")
+        variables = snapshot["environment"]["variables"]
+        if before != variables.get("PATH"):
+            require(
+                operation["revision"] == revision
+                and (before, variables.get("PATH")) == recovery_paths,
+                "review PATH change differs from the approved test",
+            )
+            variables["PATH"] = before
+        require(
+            snapshot == original and digest(snapshot) == operation["inputs"],
+            "review inputs changed during test recovery",
+        )
+        decision = validity_decision(checkpoint, "review", revision, snapshot)
     return (
         decision["status"] == "reusable"
         and decision["previousOperation"] == operation["id"]

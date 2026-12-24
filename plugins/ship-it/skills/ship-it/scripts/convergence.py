@@ -352,7 +352,12 @@ def spend_allowance(
                 limit["used"] += 1
 
 
-def check_dispatch(checkpoint: dict[str, Any], request: dict[str, Any]) -> None:
+def check_dispatch(
+    checkpoint: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    recovery_paths: tuple[str, str] | None = None,
+) -> None:
     """Check current scope, revision and review prerequisites."""
     require(
         checkpoint["workflow"]["status"] == "active",
@@ -376,12 +381,19 @@ def check_dispatch(checkpoint: dict[str, Any], request: dict[str, Any]) -> None:
     )
     if request["kind"] == "test":
         require(
-            review_clean(checkpoint, request["revision"]),
+            review_clean(
+                checkpoint, request["revision"], recovery_paths=recovery_paths
+            ),
             "broad test requires review-clean current revision",
         )
 
 
-def review_clean(checkpoint: dict[str, Any], revision: str) -> bool:
+def review_clean(
+    checkpoint: dict[str, Any],
+    revision: str,
+    *,
+    recovery_paths: tuple[str, str] | None = None,
+) -> bool:
     """Accept only current-revision review attestations in the selected storage."""
     verdicts = checkpoint["gateVerdicts"]
     if checkpoint["bookkeeping"]["evidence"]:
@@ -405,8 +417,10 @@ def review_clean(checkpoint: dict[str, Any], revision: str) -> bool:
         verdicts = record.get("results")
     if not isinstance(verdicts, list):
         return False
-    return any(
-        isinstance(verdict, dict)
+    candidates = [
+        verdict
+        for verdict in verdicts
+        if isinstance(verdict, dict)
         and verdict.get("sourceRevision", verdict.get("revision")) == revision
         and verdict.get("gate", verdict.get("id"))
         in (
@@ -416,11 +430,26 @@ def review_clean(checkpoint: dict[str, Any], revision: str) -> bool:
             "gate-inline-review",
         )
         and verdict.get("status") == "passed"
+    ]
+    if recovery_paths is not None:
+        # A duplicate direct receipt cannot mask invalid structured evidence.
+        structured = [
+            v for v in candidates if v.get("provider") == "ship-it-validation-reuse"
+        ]
+        if structured:
+            return all(
+                review_provenance_valid(
+                    checkpoint, verdict, revision, recovery_paths=recovery_paths
+                )
+                for verdict in structured
+            )
+    return any(
+        verdict.get("status") == "passed"
         and (
             verdict.get("provider") != "ship-it-validation-reuse"
             or review_provenance_valid(checkpoint, verdict, revision)
         )
-        for verdict in verdicts
+        for verdict in candidates
     )
 
 

@@ -114,9 +114,20 @@ class ValidationReuseTest(reservations.ReservationFixture):
             result["findings"] = []
         self.assert_ok(self.finish("initial", result))
 
-    def prepare_path_recovery(self) -> None:
+    def prepare_path_recovery(
+        self,
+        *,
+        ending: str = "Test Verdict: PASS (partial)",
+        shared_path: bool = False,
+    ) -> None:
+        if shared_path:
+            self.spec["environment"]["variables"].extend(["PATH", "SAI_REVIEW_ONLY"])
+            self.save_manifest()
         self.complete()
-        self.spec["environment"]["variables"].append("PATH")
+        if shared_path:
+            self.spec["environment"]["variables"].remove("SAI_REVIEW_ONLY")
+        else:
+            self.spec["environment"]["variables"].append("PATH")
         self.save_manifest()
         self.assert_ok(self.structured("manual", "test"))
         self.report = self.output.with_name("report.json")
@@ -134,7 +145,7 @@ class ValidationReuseTest(reservations.ReservationFixture):
             "startedAt": "2026-10-15T21:00:02Z",
             "completedAt": "2026-10-15T21:00:05Z",
         }
-        response = f"HEAD {self.revision}\nOffline only\nTest Verdict: PASS (partial)"
+        response = f"HEAD {self.revision}\nOffline only\n{ending}"
         result = {
             "owner": owner,
             "dispatchId": "tester",
@@ -265,6 +276,77 @@ class ValidationReuseTest(reservations.ReservationFixture):
         self.assertIn(
             "recovery-bound-to-original-revision", self.assess("test")["reasons"]
         )
+
+    def test_t3_path_recovery_preserves_tester_verdict(self) -> None:
+        verdict = "TEST_ADVERSARY_VERDICT: PASS (partial)"
+        self.prepare_path_recovery(
+            shared_path=True,
+            ending="Criteria:\n- **AC1.** Replay - PASS.\nAC2. Export - UNTESTED\nUntested: AC2 offline\n"
+            f"Tested replay.\n{verdict}\n",
+        )
+        original = self.report.read_bytes()
+        before = self.read()
+        with patch.dict(
+            os.environ, PATH=os.environ["PATH"] + os.pathsep + str(self.repository)
+        ):
+            self.assert_ok(self.recover_test())
+        result = self.read()["convergence"]["reservations"][-1]["result"]
+        self.assertEqual(result["summary"], verdict)
+        self.assertEqual(result["untested"], ["ac2"])
+        self.assertEqual(self.report.read_bytes(), original)
+        after = self.read()
+        self.assertEqual(before["gateVerdicts"], after["gateVerdicts"][:-1])
+        self.assertEqual(
+            before["convergence"]["reservations"][0],
+            after["convergence"]["reservations"][0],
+        )
+
+    def test_t3_path_recovery_rechecks_review_inputs_and_artifact(self) -> None:
+        self.prepare_path_recovery(shared_path=True)
+        before = self.read()
+        direct = dict(before["gateVerdicts"][0], provider="claude-code")
+        direct.pop("provenance")
+        before["gateVerdicts"].insert(0, direct)
+        self.write(before)
+        with patch.dict(
+            os.environ, PATH=os.environ["PATH"] + os.pathsep + str(self.repository)
+        ):
+            with patch.dict(os.environ, SAI_REVIEW_ONLY="changed"):
+                self.assert_denied(self.recover_test())
+            self.output.write_text("changed review")
+            self.assert_denied(self.recover_test())
+        self.assertEqual(before, self.read())
+
+    def test_t3_path_recovery_rejects_ambiguous_verdicts(self) -> None:
+        verdict = "TEST_ADVERSARY_VERDICT: PASS (partial)"
+        details = "Criteria:\n- AC1. Replay - PASS\n- AC2. Export - UNTESTED\nUntested: AC2 offline\n"
+        initial = self.read()
+        for ending in (
+            verdict,
+            details.replace("AC2 offline", " ") + verdict,
+            details.replace("AC2 offline", "AC1 offline") + verdict,
+            details.replace(" - PASS", " - FAIL") + verdict,
+            details.replace(" - UNTESTED", " - PASS") + verdict,
+            details.replace("AC2.", "AC3.") + verdict,
+            f"Untested: AC2 offline\n{verdict}",
+            f"{details}Test Verdict: FAIL\n{verdict}",
+            f"{details}{verdict}\nTest Verdict: PASS (partial)",
+            f"{details}{verdict}\n{verdict}",
+            f"{details}quoted {verdict}",
+            f"{details}{verdict}\nextra",
+            f"{details}TEST_ADVERSARY_VERDICT: BLOCKED",
+            "prefix Test Verdict: PASS (partial)",
+        ):
+            with self.subTest(ending=ending):
+                self.write(copy.deepcopy(initial))
+                self.prepare_path_recovery(ending=ending)
+                before = self.read()
+                with patch.dict(
+                    os.environ,
+                    PATH=os.environ["PATH"] + os.pathsep + str(self.repository),
+                ):
+                    self.assert_denied(self.recover_test())
+                self.assertEqual(self.read(), before)
 
     def test_t3_path_recovery_requires_matching_evidence(self) -> None:
         self.prepare_path_recovery()
